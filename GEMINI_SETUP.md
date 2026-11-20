@@ -65,3 +65,13 @@ Official implementation references:
 - https://github.com/googleapis/python-genai/blob/main/google/genai/_live_converters.py
 - https://ai.google.dev/gemini-api/docs/live
 - https://ai.google.dev/gemini-api/docs/live-guide
+
+## Optional OpenAI hotel knowledge
+
+Set `OPENAI_HOTEL_VECTOR_STORE_ID` to the OpenAI vector store containing approved
+Grand Hotel D’Europe FAQs and policies. The existing `OPENAI_API_KEY` needs
+read access to that store. Configure the receptionist prompt for that hotel
+before routing a hotel number. Gemini can request short factual excerpts from
+the store through a read-only tool. Apply this configuration only to a hotel
+test deployment or a service dedicated to that property. No live prices,
+availability, CRM writes, or bookings are implemented.

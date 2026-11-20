@@ -16,6 +16,7 @@ from aiohttp import web, WSMsgType
 from websockets.asyncio.client import connect
 import eleven_bridge
 import gemini_bridge
+import hotel_knowledge
 
 SMARTFLO = 'https://api-smartflo.tatateleservices.com'
 PHONE = re.compile(r'^\+?[0-9]{10,15}$')
@@ -48,6 +49,7 @@ class Settings:
     elevenlabs_agent: str = ''
     gemini_key: str = ''
     gemini_model: str = ''
+    hotel_vector_store: str = ''
     gemini_voice: str = 'Aoede'
 
     def voice_ready(self):
@@ -75,6 +77,7 @@ class Settings:
             elevenlabs_agent=os.getenv('ELEVENLABS_AGENT_ID', ''),
             gemini_key=os.getenv('GEMINI_API_KEY', ''),
             gemini_model=os.getenv('GEMINI_LIVE_MODEL', ''),
+            hotel_vector_store=os.getenv('OPENAI_HOTEL_VECTOR_STORE_ID', ''),
             gemini_voice=os.getenv('GEMINI_VOICE', 'Aoede'),
         )
 
@@ -285,9 +288,15 @@ class Bridge:
             def gemini_event(name):
                 trace['stage'] = name
                 self.voice_event(name, trace)
+            async def lookup(topic):
+                return await hotel_knowledge.lookup(self.settings.openai_key,
+                                                    self.settings.hotel_vector_store, topic)
+            knowledge_lookup = lookup if hotel_knowledge.configured(
+                self.settings.openai_key, self.settings.hotel_vector_store) else None
             await gemini_bridge.run(socket, stream, self.settings.gemini_key,
                                     self.settings.gemini_model, self.settings.gemini_voice,
-                                    self.settings.instructions, gemini_event)
+                                    self.settings.instructions, gemini_event,
+                                    knowledge_lookup=knowledge_lookup)
             return
         if self.settings.voice_provider == 'elevenlabs':
             trace['stage'] = 'connecting_elevenlabs'

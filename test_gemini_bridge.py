@@ -41,6 +41,9 @@ class Session:
     async def send_realtime_input(self, **data):
         await self.sent.put(('audio', data))
 
+    async def send_tool_response(self, **data):
+        await self.sent.put(('tool', data))
+
     async def receive(self):
         self.receive_count += 1
         while True:
@@ -160,6 +163,27 @@ class GeminiTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await asyncio.wait_for(self.task, 2)
         self.assertEqual(self.session.receive_count, 1)
+
+    async def test_hotel_lookup_returns_matching_tool_response(self):
+        async def lookup(topic):
+            self.assertEqual(topic, 'check-in policy')
+            return {'status': 'found', 'excerpts': ['Check-in details.']}
+
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            group.create_task(gemini_bridge.run(
+                self.phone, 'test', 'fake-key', 'test-model', 'Aoede',
+                'Hotel assistant', self.events.append, self.factory, lookup))
+            await self.session.sent.get()
+            self.assertIn('tools', self.config)
+            await self.session.incoming.put(types.LiveServerMessage(
+                tool_call=types.LiveServerToolCall(function_calls=[
+                    types.FunctionCall(id='lookup-1', name='lookup_hotel_knowledge',
+                                       args={'topic': 'check-in policy'})])))
+            kind, data = await self.session.sent.get()
+            self.assertEqual(kind, 'tool')
+            self.assertEqual(data['function_responses'][0]['id'], 'lookup-1')
+            self.assertEqual(data['function_responses'][0]['response']['status'], 'found')
+            await self.phone.incoming.put({'event': 'stop'})
 
     async def test_missing_configuration_never_opens_google(self):
         self.assertFalse(gemini_bridge.configured('key', 'https://untrusted.example/model'))
