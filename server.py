@@ -42,6 +42,8 @@ class Settings:
     max_seconds: int = 300
     max_connections: int = 2
     instructions: str = BASE_INSTRUCTIONS
+    gemini_key: str = ''
+    gemini_voice: str = 'Kore'
     voice_provider: str = 'openai'
     elevenlabs_key: str = ''
     elevenlabs_agent: str = ''
@@ -59,6 +61,8 @@ class Settings:
             max_seconds=max(10, min(900, int(os.getenv('MAX_CALL_SECONDS', '300')))),
             max_connections=max(1, min(10, int(os.getenv('MAX_CONCURRENT_CALLS', '2')))),
             instructions=os.getenv('ASSISTANT_INSTRUCTIONS', BASE_INSTRUCTIONS),
+            gemini_key=os.getenv('GEMINI_API_KEY', '').strip(),
+            gemini_voice=os.getenv('GEMINI_TTS_VOICE', 'Kore'),
             voice_provider=os.getenv('VOICE_PROVIDER', 'openai'),
             elevenlabs_key=os.getenv('ELEVENLABS_API_KEY', ''),
             elevenlabs_agent=os.getenv('ELEVENLABS_AGENT_ID', ''),
@@ -117,6 +121,8 @@ class Bridge:
                 return response(401, {'error': 'Unauthorized'})
             credentials_ready = (bool(self.settings.elevenlabs_key and self.settings.elevenlabs_agent)
                                  if self.settings.voice_provider == 'elevenlabs' else
+                                 bool(self.settings.openai_key and self.settings.gemini_key)
+                                 if self.settings.voice_provider == 'openai_gemini' else
                                  bool(self.settings.openai_key) if self.settings.voice_provider == 'openai' else False)
             if not credentials_ready:
                 self.voice_event('voice_credentials_missing')
@@ -141,6 +147,7 @@ class Bridge:
         if path == '/api/status':
             return response(200, {
                 'openai_configured': bool(self.settings.openai_key),
+                'gemini_configured': bool(self.settings.gemini_key),
                 'voice_provider': self.settings.voice_provider,
                 'elevenlabs_configured': bool(self.settings.elevenlabs_key and self.settings.elevenlabs_agent),
                 'smartflo_configured': bool(self.settings.smartflo_token),
@@ -281,16 +288,24 @@ class Bridge:
         }, max_size=1048576, open_timeout=15) as ai:
             trace['stage'] = 'awaiting_ai_session'
             self.voice_event('openai_connected', trace)
-            await ai.send(json.dumps({'type': 'session.update', 'session': {
+            hybrid = self.settings.voice_provider == 'openai_gemini'
+            session = {
                 'type': 'realtime', 'instructions': self.settings.instructions,
-                'output_modalities': ['audio'],
-                'audio': {
-                    'input': {'format': {'type': 'audio/pcmu'}, 'turn_detection': {
-                        'type': 'server_vad', 'create_response': True, 'interrupt_response': True,
-                    }},
-                    'output': {'format': {'type': 'audio/pcmu'}, 'voice': self.settings.voice},
-                },
-            }}))
+                'output_modalities': ['text' if hybrid else 'audio'],
+                'audio': {'input': {'format': {'type': 'audio/pcmu'}, 'turn_detection': {
+                    'type': 'server_vad', 'create_response': True, 'interrupt_response': True,
+                }}},
+            }
+            if hybrid:
+                import gemini_speech
+                session['instructions'] += (
+                    ' Speak in short plain sentences, maximum 35 words per turn. '
+                    'Introduce yourself as an AI assistant. Follow the caller in Tamil or Indian English. '
+                    'Never promise rates or availability. Do not repeat sensitive personal details.'
+                )
+            else:
+                session['audio']['output'] = {'format': {'type': 'audio/pcmu'}, 'voice': self.settings.voice}
+            await ai.send(json.dumps({'type': 'session.update', 'session': session}))
             state = {'ready': False, 'pending': [], 'pending_bytes': 0,
                      'tail': b'', 'chunk': 0, 'item': None, 'sent': 0,
                      'played': 0, 'marks': {}, 'mark_counter': 0, 'audio_started': False}
@@ -342,7 +357,36 @@ class Bridge:
                         if marker and marker[0] == state['item']:
                             state['played'] = max(state['played'], marker[1])
 
+            replies = asyncio.Queue(maxsize=1)
+            interrupted = asyncio.Event()
+            active_response = None
+
+            async def speak(text):
+                data = await gemini_speech.synthesize(text, self.settings.gemini_key,
+                                                      self.settings.gemini_voice)
+                for pos in range(0, len(data), 800):
+                    if interrupted.is_set():
+                        return
+                    await send_audio(data[pos:pos+800], final=pos+800 >= len(data))
+                    await asyncio.sleep(0.1)
+
+            async def playback():
+                while True:
+                    text = await replies.get()
+                    interrupted.clear()
+                    speech = asyncio.create_task(speak(text))
+                    stop = asyncio.create_task(interrupted.wait())
+                    try:
+                        done, _ = await asyncio.wait([speech, stop], return_when=asyncio.FIRST_COMPLETED)
+                        if speech in done:
+                            speech.result()
+                    finally:
+                        speech.cancel()
+                        stop.cancel()
+                        await asyncio.gather(speech, stop, return_exceptions=True)
+
             async def receive_ai():
+                nonlocal active_response
                 async for raw in ai:
                     event = json.loads(raw)
                     kind = event.get('type')
@@ -356,13 +400,29 @@ class Bridge:
                         for pending in state['pending']:
                             await ai.send(pending)
                         state['pending'].clear()
-                    elif kind == 'response.output_audio.delta':
+                    elif hybrid and kind == 'response.created':
+                        active_response = event['response']['id']
+                    elif hybrid and kind == 'response.done' and event['response']['status'] == 'completed':
+                        response = event['response']
+                        if not active_response or response['id'] != active_response:
+                            continue
+                        active_response = None
+                        text = ' '.join(part['text'] for item in response['output']
+                                        if item['type'] == 'message' for part in item['content']
+                                        if part['type'] == 'output_text')
+                        replies.put_nowait(text)
+                    elif not hybrid and kind == 'response.output_audio.delta':
                         if event.get('item_id') != state['item']:
                             state.update(item=event.get('item_id'), sent=0, played=0, marks={}, tail=b'')
                         await send_audio(base64.b64decode(event['delta'], validate=True))
-                    elif kind == 'response.output_audio.done':
+                    elif not hybrid and kind == 'response.output_audio.done':
                         await send_audio(b'', final=True)
                     elif kind == 'input_audio_buffer.speech_started':
+                        if hybrid:
+                            active_response = None
+                            interrupted.set()
+                            if not replies.empty():
+                                replies.get_nowait()
                         await socket.send(json.dumps({'event': 'clear', 'streamSid': stream}))
                         if state['item']:
                             await ai.send(json.dumps({'type': 'conversation.item.truncate',
@@ -377,6 +437,8 @@ class Bridge:
                         raise RuntimeError('Realtime response failed')
 
             tasks = [asyncio.create_task(receive_caller()), asyncio.create_task(receive_ai())]
+            if hybrid:
+                tasks.append(asyncio.create_task(playback()))
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
@@ -437,3 +499,4 @@ def create_app(settings=None, connector=None):
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     web.run_app(create_app(), host='0.0.0.0', port=int(os.getenv('PORT', '10000')), access_log=None)
+
